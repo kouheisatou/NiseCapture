@@ -21,6 +21,7 @@ func receive(_ event: CaptureEvent) {
     case .failed(let s):
         print("ERROR", s)
         exit(4)
+    case .waiting(_): break
     case .closed(_): closed = true
     }
 }

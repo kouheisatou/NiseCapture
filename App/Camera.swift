@@ -64,6 +64,7 @@ struct FrameView {
 
 enum CaptureEvent {
     case frame(FrameView)
+    case waiting(Int)
     case closed(Int)
     case saving
     case writing(Bool)
@@ -83,6 +84,12 @@ final class Camera {
         CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue))
     private var source: Process?
     private var demoTimer: DispatchSourceTimer?
+    private var retryTimer: DispatchSourceTimer?
+    private var usbURL: URL?
+    private var secretKey: String?
+    private var useStereo = true
+    private var timedOut = false
+    private var waitingReconnect = false
     private var mode: DisplayMode = .both
     private var writer: MovieWriter?
     private var requested: URL?
@@ -115,65 +122,112 @@ final class Camera {
         lastRate = 0
         stopping = false
     }
+    private var isRecordingActive: Bool { writer != nil || requested != nil }
     func start(usb: URL, secret: String, stereo: Bool) {
         engine.async {
             guard !self.finishing, self.source == nil && self.demoTimer == nil else { return }
-            self.reset()
-            let p = Process()
-            let input = Pipe()
-            let output = Pipe()
-            p.executableURL = usb
-            p.arguments = ["--model", "old", stereo ? "--3d" : "--2d"]
-            p.standardInput = input
-            p.standardOutput = output
-            p.standardError = FileHandle.nullDevice
-            p.environment = ["PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8"]
-            do {
-                try p.run()
-            } catch {
-                self.emit(.closed(8))
-                return
+            self.retryTimer?.cancel()
+            self.retryTimer = nil
+            self.usbURL = usb
+            self.secretKey = secret
+            self.useStereo = stereo
+            self.launchUSB()
+        }
+    }
+    private func launchUSB() {
+        guard !finishing, !stopping, source == nil, demoTimer == nil,
+            let usb = usbURL, let secret = secretKey
+        else { return }
+        reset()
+        timedOut = false
+        let p = Process()
+        let input = Pipe()
+        let output = Pipe()
+        p.executableURL = usb
+        p.arguments = ["--model", "old", useStereo ? "--3d" : "--2d"]
+        p.standardInput = input
+        p.standardOutput = output
+        p.standardError = FileHandle.nullDevice
+        p.environment = ["PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8"]
+        do {
+            try p.run()
+        } catch {
+            if isRecordingActive {
+                waitingReconnect = true
+                emit(.waiting(8))
+                scheduleReconnect()
+            } else {
+                usbURL = nil
+                secretKey = nil
+                emit(.closed(8))
             }
-            self.source = p
-            do { try input.fileHandleForWriting.write(contentsOf: Data((secret + "\n").utf8)) } catch {
+            return
+        }
+        waitingReconnect = false
+        source = p
+        do { try input.fileHandleForWriting.write(contentsOf: Data((secret + "\n").utf8)) } catch {
+            if p.isRunning { p.terminate() }
+        }
+        try? input.fileHandleForWriting.close()
+        reader.async {
+            let h = output.fileHandleForReading
+            // Continue draining USB while the hardware encoder starts. Limit retained frames.
+            let slots = DispatchSemaphore(value: 12)
+            var malformed = false
+            do {
+                while let packet = try Packet.read(h.fileDescriptor) {
+                    let now = clockNow()
+                    slots.wait()
+                    self.engine.async {
+                        defer { slots.signal() }
+                        autoreleasepool { if !self.stopping { self.accept(packet, now) } }
+                    }
+                }
+            } catch {
+                malformed = true
                 if p.isRunning { p.terminate() }
             }
-            try? input.fileHandleForWriting.close()
-            self.reader.async {
-                let h = output.fileHandleForReading
-                // Continue draining USB while the hardware encoder starts. Limit retained frames.
-                let slots = DispatchSemaphore(value: 12)
-                var malformed = false
-                do {
-                    while let packet = try Packet.read(h.fileDescriptor) {
-                        let now = clockNow()
-                        slots.wait()
-                        self.engine.async {
-                            defer { slots.signal() }
-                            autoreleasepool { if !self.stopping { self.accept(packet, now) } }
-                        }
-                    }
-                } catch {
-                    malformed = true
-                    if p.isRunning { p.terminate() }
+            try? h.close()
+            p.waitUntilExit()
+            self.engine.async {
+                let reason = malformed ? 7 : (self.timedOut ? 6 : Int(p.terminationStatus))
+                self.source = nil
+                self.timedOut = false
+                if !self.stopping && self.isRecordingActive && reason != 0 && reason != 5
+                    && self.usbURL != nil && self.secretKey != nil
+                {
+                    self.waitingReconnect = true
+                    self.emit(.waiting(reason))
+                    self.scheduleReconnect()
+                    return
                 }
-                try? h.close()
-                p.waitUntilExit()
-                let reason = malformed ? 7 : Int(p.terminationStatus)
-                self.engine.async {
-                    self.source = nil
-                    self.commit()
-                    self.emit(.closed(self.stopping ? 0 : reason))
-                    self.completeIfReady()
-                }
+                self.waitingReconnect = false
+                self.usbURL = nil
+                self.secretKey = nil
+                self.commit()
+                self.emit(.closed(self.stopping ? 0 : reason))
+                self.completeIfReady()
             }
-            self.watch(p)
         }
+        watch(p)
+    }
+    private func scheduleReconnect() {
+        retryTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: engine)
+        timer.schedule(deadline: .now() + 1.0)
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.retryTimer = nil
+            self.launchUSB()
+        }
+        retryTimer = timer
+        timer.resume()
     }
     private func watch(_ target: Process) {
         engine.asyncAfter(deadline: .now() + 1) {
             guard self.source === target, target.isRunning, !self.stopping else { return }
             if clockNow() - self.lastFrame > (self.total > 0 ? 5 : 24) {
+                self.timedOut = true
                 self.end(target)
                 return
             }
@@ -211,10 +265,18 @@ final class Camera {
         engine.async {
             if let then { self.endWait.append(then) }
             self.stopping = true
+            let wasWaiting = self.waitingReconnect
+            self.waitingReconnect = false
+            self.retryTimer?.cancel()
+            self.retryTimer = nil
+            self.usbURL = nil
+            self.secretKey = nil
             self.commit()
             if let demo = self.demoTimer {
                 demo.cancel()
                 self.demoTimer = nil
+                self.emit(.closed(0))
+            } else if wasWaiting && self.source == nil {
                 self.emit(.closed(0))
             }
             if let p = self.source { self.end(p) }
@@ -222,7 +284,7 @@ final class Camera {
         }
     }
     private func completeIfReady() {
-        if source == nil && demoTimer == nil && !finishing {
+        if source == nil && demoTimer == nil && retryTimer == nil && !finishing {
             let all = endWait
             endWait.removeAll()
             DispatchQueue.main.async { all.forEach { $0() } }
@@ -243,8 +305,16 @@ final class Camera {
             self.recordMode = self.mode
         }
     }
-    func finish() { engine.async { self.commit() } }
-    private func commit(_ problem: String? = nil) {
+    func finish() {
+        engine.async {
+            let wasWaiting = self.waitingReconnect
+            self.waitingReconnect = false
+            self.retryTimer?.cancel()
+            self.retryTimer = nil
+            self.commit(closeAfter: wasWaiting && self.source == nil)
+        }
+    }
+    private func commit(_ problem: String? = nil, closeAfter: Bool = false) {
         guard !finishing else { return }
         let cancelled = requested != nil
         requested = nil
@@ -256,6 +326,12 @@ final class Camera {
                 emit(.failed("最初のコマを受け取る前に終了しました。"))
             } else {
                 emit(.writing(false))
+            }
+            if closeAfter {
+                usbURL = nil
+                secretKey = nil
+                emit(.closed(0))
+                completeIfReady()
             }
             return
         }
@@ -270,6 +346,11 @@ final class Camera {
                 case .failure(let err): self.emit(.failed(err.localizedDescription))
                 }
                 if let problem { self.emit(.failed(problem)) }
+                if closeAfter && !self.stopping && self.source == nil && self.demoTimer == nil {
+                    self.usbURL = nil
+                    self.secretKey = nil
+                    self.emit(.closed(0))
+                }
                 self.completeIfReady()
             }
         }

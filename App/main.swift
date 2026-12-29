@@ -1,5 +1,47 @@
 import AppKit
 import Foundation
+import Security
+
+enum Keychain {
+    private static let service = Bundle.main.bundleIdentifier ?? "jp.ikameshi.NiseCapture"
+    private static let account = "product-key"
+
+    private static var baseQuery: [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+    }
+
+    static func load() -> String? {
+        var query = baseQuery
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+            let data = item as? Data,
+            let secret = String(data: data, encoding: .utf8),
+            !secret.isEmpty
+        else { return nil }
+        return secret
+    }
+
+    static func save(_ secret: String) {
+        let data = Data(secret.utf8)
+        let attributes: [String: Any] = [kSecValueData as String: data]
+        let status = SecItemUpdate(baseQuery as CFDictionary, attributes as CFDictionary)
+        if status == errSecItemNotFound {
+            var addQuery = baseQuery
+            addQuery[kSecValueData as String] = data
+            SecItemAdd(addQuery as CFDictionary, nil)
+        }
+    }
+
+    static func delete() {
+        SecItemDelete(baseQuery as CFDictionary)
+    }
+}
 
 extension DisplayMode {
     var label: String {
@@ -63,7 +105,7 @@ final class Viewer: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let status = label("", 12, .medium, .secondaryLabelColor), elapsed = label("", 13, .semibold)
     let pixels = label("", 12, .regular, .secondaryLabelColor)
     let connectItem = NSMenuItem(), formatItem = NSMenuItem(), recordItem = NSMenuItem(),
-        photoItem = NSMenuItem()
+        photoItem = NSMenuItem(), clearKeyItem = NSMenuItem()
     var saveTo: URL = FileManager.default.urls(for: .moviesDirectory, in: .userDomainMask).first!
         .appendingPathComponent("NiseCapture", isDirectory: true)
     var stereo = true, running = false, live = false, demo = false, recording = false, finalizing = false,
@@ -102,6 +144,7 @@ final class Viewer: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let source = sub("キャプチャ")
         source.autoenablesItems = false
         menuItem(source, "接続を解除", #selector(disconnect), "d", connectItem)
+        menuItem(source, "保存したキーを削除", #selector(clearSavedKey), "", clearKeyItem)
         menuItem(source, "3D入力を使用", #selector(toggleFormat), "", formatItem)
         formatItem.state = .on
         menuItem(source, "テスト映像", #selector(startDemo), "t")
@@ -156,7 +199,7 @@ final class Viewer: NSObject, NSApplicationDelegate, NSWindowDelegate {
         logo.contentTintColor = .systemTeal
         let title = label("旧3DS に接続", 24, .semibold)
         let guide = label("偽トロキャプチャのプロダクトキー", 13, .medium)
-        let hint = label("キーはアプリを閉じると消えます。", 12, .regular, .secondaryLabelColor)
+        let hint = label("キーはキーチェーンに保存されます。", 12, .regular, .secondaryLabelColor)
         key.placeholderString = "20文字・ハイフン可"
         key.controlSize = .large
         key.font = .monospacedSystemFont(ofSize: 15, weight: .medium)
@@ -265,6 +308,9 @@ final class Viewer: NSObject, NSApplicationDelegate, NSWindowDelegate {
         ])
         status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         configure()
+        if let saved = Keychain.load() {
+            key.stringValue = saved
+        }
         win.center()
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -279,6 +325,7 @@ final class Viewer: NSObject, NSApplicationDelegate, NSWindowDelegate {
         login.isEnabled = !running && !finalizing
         cancel.isHidden = !running
         formatItem.isEnabled = !running
+        clearKeyItem.isEnabled = !running
         connectItem.isEnabled = running
         let canRecord = live && !finalizing && last?.mode == selected
         layouts.isEnabled = live && !recording && !finalizing
@@ -345,6 +392,13 @@ final class Viewer: NSObject, NSApplicationDelegate, NSWindowDelegate {
             info.stringValue = "切断しています…"
             camera.stop()
         }
+    }
+    @objc func clearSavedKey() {
+        guard !running else { return }
+        keyCache = ""
+        key.stringValue = ""
+        Keychain.delete()
+        info.stringValue = "保存したキーを削除しました。"
     }
     @objc func startDemo() {
         guard !running && !finalizing else { return }
@@ -477,6 +531,10 @@ final class Viewer: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     func receive(_ event: CaptureEvent) {
         switch event {
+        case .waiting(_):
+            pixels.stringValue = ""
+            noteUntil = 0
+            status.stringValue = "電源オフまたはUSB切断を検知　再接続を待っています…"
         case .closed(let code):
             let didShow = live
             running = false
@@ -488,8 +546,11 @@ final class Viewer: NSObject, NSApplicationDelegate, NSWindowDelegate {
             status.stringValue = ""
             win.title = "NiseCapture"
             if !exiting {
-                if code == 5 { keyCache = "" }
-                key.stringValue = keyCache
+                if code == 5 {
+                    keyCache = ""
+                    Keychain.delete()
+                }
+                key.stringValue = keyCache.isEmpty ? (Keychain.load() ?? "") : keyCache
                 let messages = [
                     0: "", 2: "USBモジュールの起動に失敗しました。", 3: "旧3DSのUSBを1台だけ接続してください。",
                     4: "USBを開けません。ほかのキャプチャソフトを終了して、再接続してください。", 5: "キーを確認し、もう一度入力してください。",
@@ -531,6 +592,7 @@ final class Viewer: NSObject, NSApplicationDelegate, NSWindowDelegate {
             last = frame
             if !live {
                 live = true
+                if !demo && !keyCache.isEmpty { Keychain.save(keyCache) }
                 win.title = demo ? "NiseCapture　·　テスト映像" : "NiseCapture　·　旧3DS"
                 configure()
                 fitWindow()
